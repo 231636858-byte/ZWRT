@@ -1,0 +1,109 @@
+name: Build G7615 (ZWRT next + #266)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_device:
+        description: 'Device profile to build'
+        required: true
+        default: 'zte_g7615'
+        type: choice
+        options:
+          - zte_g7615
+      keep_luci_zh:
+        description: 'Keep LuCI Chinese language pack'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout ZWRT next
+        uses: actions/checkout@v4
+        with:
+          ref: next
+          fetch-depth: 0
+
+      - name: Verify #266 fix is present
+        run: |
+          git log --oneline -20
+          if git cat-file -e 55416e4348ddfa6eb461f7627a312a4cef7087f2^{commit} 2>/dev/null; then
+            echo "#266 fix commit 55416e4 found in history"
+          else
+            echo "WARNING: #266 fix commit 55416e4 NOT found in fetched history"
+          fi
+          if git merge-base --is-ancestor 55416e4348ddfa6eb461f7627a312a4cef7087f2 HEAD; then
+            echo "OK: #266 fix is ancestor of HEAD"
+          else
+            echo "WARNING: #266 fix is NOT ancestor of HEAD"
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang ca-certificates ccache curl file gawk \
+            gcc gettext git libncurses-dev libssl-dev python3 python3-setuptools \
+            rsync swig unzip wget xz-utils zstd zlib1g-dev
+
+      - name: Update feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure for G7615
+        run: |
+          # zte_g7615 inherits Device/zte-zx279132-onu-syzygy (prod-single-104:
+          # 12M FIT kernel + 104M UBI rootfs). PON packages (kmod-zte-npu-pon,
+          # zte-pon-tools, luci-app-zte-pon, zh-cn) are already in the board's
+          # DEVICE_PACKAGES, so do NOT set them again here — defconfig pulls them in.
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y
+          EOF
+          if [ "${{ github.event.inputs.keep_luci_zh }}" = "true" ]; then
+            cat >> .config <<'EOF'
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-opkg-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-uhttpd-zh-cn=y
+          EOF
+            echo "Chinese LuCI base packages enabled"
+          else
+            echo "Using board default LuCI language"
+          fi
+          make defconfig
+          echo "=== resolved config (target / device) ==="
+          grep -E 'CONFIG_TARGET_zte|DEVICE_zte_g7615' .config | head -20
+          echo "=== resolved config (PON / zh-cn) ==="
+          grep -E 'kmod-zte-npu-pon|zte-pon-tools|luci-app-zte-pon|luci-i18n-.*zh-cn' .config | head -40
+
+      - name: Build firmware
+        run: |
+          make -j$(nproc) V=s
+          echo "=== build output ==="
+          find bin/targets -type f -maxdepth 4 -printf '%p %s bytes\n' | sort
+
+      - name: Collect artifacts
+        id: collect
+        run: |
+          mkdir -p artifacts
+          find bin/targets -type f \( -name '*sysupgrade*.bin' -o -name '*.itb' -o -name '*.manifest' \) -exec cp -v {} artifacts/ \;
+          ls -lh artifacts
+          test -n "$(ls -A artifacts)" || { echo "No firmware artifacts produced"; exit 1; }
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: zte-g7615-zwrt-next-266
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
